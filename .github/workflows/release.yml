@@ -1,12 +1,19 @@
 name: Release
 
 # Builds EdgeProfileMonitor.exe, signs it with Azure Artifact Signing, and publishes it.
-# Push a tag like v1.0.0 to publish a release; "Run workflow" builds and signs
-# without publishing (the signed exe is kept as a workflow artifact).
+# To publish: Actions -> Release -> Run workflow, enter a version (e.g. 1.0.0).
+# The run builds, signs, creates tag v<version> and publishes the release.
+# Leave the version empty to build and sign only (the signed exe is kept as a
+# workflow artifact). Pushing a v* tag also publishes.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish, e.g. 1.0.0 (empty = build and sign only)'
+        required: false
+        default: ''
 
 concurrency:
   group: release
@@ -39,11 +46,24 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Work out the version
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ('${{ github.ref_type }}' -eq 'tag') { $v = '${{ github.ref_name }}' -replace '^v','' ; $publish = 'true' }
+          elseif ($env:INPUT_VERSION) { $v = $env:INPUT_VERSION.Trim() -replace '^v','' ; $publish = 'true' }
+          else { $v = '0.0.0'; $publish = 'false' }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3, got '$v'" }
+          "version=$v" | Out-File $env:GITHUB_OUTPUT -Append
+          "tag=v$v" | Out-File $env:GITHUB_OUTPUT -Append
+          "publish=$publish" | Out-File $env:GITHUB_OUTPUT -Append
+
       - name: Build
         shell: pwsh
         run: |
-          $version = '${{ github.ref_name }}' -replace '^v',''
-          if ('${{ github.ref_type }}' -ne 'tag') { $version = '0.0.0' }
+          $version = '${{ steps.ver.outputs.version }}'
           dotnet build "$env:PROJECT" -c Release -nologo -p:Version=$version
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "src/bin/Release/net48/$env:EXE" dist/
@@ -77,11 +97,13 @@ jobs:
           path: dist/*
 
       - name: Publish the release
-        if: github.ref_type == 'tag'
+        if: steps.ver.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
         shell: pwsh
         run: |
-          gh release view '${{ github.ref_name }}' 2>$null
-          if ($LASTEXITCODE -eq 0) { throw "Release ${{ github.ref_name }} already exists; it is never replaced." }
-          gh release create '${{ github.ref_name }}' "dist/$env:EXE" dist/SHA256SUMS --title "Edge Profile Monitor ${{ github.ref_name }}" --generate-notes
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Release $env:TAG already exists; it is never replaced." }
+          $global:LASTEXITCODE = 0
+          gh release create $env:TAG "dist/$env:EXE" dist/SHA256SUMS --target '${{ github.sha }}' --title "Edge Profile Monitor $env:TAG" --generate-notes

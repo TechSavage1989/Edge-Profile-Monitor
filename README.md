@@ -14,4 +14,4 @@ Install the .NET SDK (`winget install Microsoft.DotNet.SDK.8`), then run `src/bu
 
 ## Release
 
-Push a tag like `v1.0.0`. The Release workflow builds, signs and publishes `EdgeProfileMonitor.exe`.
+In GitHub: **Actions → Release → Run workflow**, enter a version such as `1.0.1`. The workflow builds, signs and publishes `EdgeProfileMonitor.exe`.
