@@ -1,0 +1,87 @@
+name: Release
+
+# Builds EdgeProfileMonitor.exe, signs it with Azure Artifact Signing, and publishes it.
+# Push a tag like v1.0.0 to publish a release; "Run workflow" builds and signs
+# without publishing (the signed exe is kept as a workflow artifact).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# Azure Artifact Signing configuration (not secret). The identifiers used to
+# sign in (tenant, client, subscription) are repository secrets.
+env:
+  SIGN_ENDPOINT: https://eus.codesigning.azure.net
+  SIGN_ACCOUNT: networktoolkit-signing
+  SIGN_PROFILE: jpaull-codesign
+  SIGN_TOOL_VERSION: '0.9.1-beta.25278.1'
+  PROJECT: src/EdgeProfileMonitor.csproj
+  EXE: EdgeProfileMonitor.exe
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    # The Entra federated credential matches this environment's OIDC subject.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}' -replace '^v',''
+          if ('${{ github.ref_type }}' -ne 'tag') { $version = '0.0.0' }
+          dotnet build "$env:PROJECT" -c Release -nologo -p:Version=$version
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "src/bin/Release/net48/$env:EXE" dist/
+
+      - name: Install the Azure Artifact Signing client
+        run: dotnet tool install --global sign --version "$env:SIGN_TOOL_VERSION"
+
+      - name: Sign in to Azure with OIDC (no stored password)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign
+        shell: pwsh
+        run: |
+          sign code trusted-signing "dist/$env:EXE" `
+            --trusted-signing-endpoint $env:SIGN_ENDPOINT `
+            --trusted-signing-account $env:SIGN_ACCOUNT `
+            --trusted-signing-certificate-profile $env:SIGN_PROFILE
+          if ($LASTEXITCODE -ne 0) { throw "sign failed" }
+          $sig = Get-AuthenticodeSignature "dist/$env:EXE"
+          "Signature: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "The signature is not valid: $($sig.StatusMessage)" }
+          (Get-FileHash "dist/$env:EXE" -Algorithm SHA256).Hash.ToLower() + "  $env:EXE" | Out-File dist/SHA256SUMS -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          path: dist/*
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release view '${{ github.ref_name }}' 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Release ${{ github.ref_name }} already exists; it is never replaced." }
+          gh release create '${{ github.ref_name }}' "dist/$env:EXE" dist/SHA256SUMS --title "Edge Profile Monitor ${{ github.ref_name }}" --generate-notes
